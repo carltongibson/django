@@ -1031,21 +1031,6 @@ a blocking database query, raising ``SynchronousOnlyOperation``. (A similar
 limitation applies to fields deferred via ``defer()`` or ``only()``.) To avoid
 this, see the advice on prefetching in :ref:`topics-db-queries-related`.
 
-Transactions
-------------
-
-Use ``async with transaction.atomic()`` for asynchronous queries and updates
-inside a transaction. Nested blocks in the same task use savepoints. A task
-that inherits another task's async atomic context cannot enter an async atomic
-block; attempting to do so raises
-:exc:`~django.db.transaction.TransactionManagementError`. Creating a task alone
-does not isolate its ORM calls from the parent's transaction. See
-:ref:`async-atomic` for task ownership and child-task lifetime requirements.
-
-The synchronous ``with transaction.atomic()`` form cannot be used directly in
-async code, but it can still be wrapped inside ``sync_to_async``.
-See :doc:`/topics/async`.
-
 .. _querying-jsonfield:
 
 Querying ``JSONField``
