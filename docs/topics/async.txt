@@ -153,6 +153,9 @@ Detailed notes can be found in :ref:`async-queries`, but in short:
 * ``async for`` is supported on all QuerySets (including the output of
   ``values()`` and ``values_list()``.)
 
+* Transactions are supported with ``async with transaction.atomic()``. See
+  :ref:`async-atomic` for details.
+
 Asynchronous model methods that use the database are also supported::
 
     async def make_book(*args, **kwargs):
@@ -161,15 +164,9 @@ Asynchronous model methods that use the database are also supported::
 
 
     async def make_book_with_tags(tags, *args, **kwargs):
-        book = await Book.objects.acreate(...)
-        await book.tags.aset(tags)
-
-Use ``async with transaction.atomic()`` for transactions with asynchronous ORM
-methods. Nested blocks in the same task use savepoints. A task that inherits
-another task's async atomic context cannot enter an async atomic block;
-attempting to do so raises
-:exc:`~django.db.transaction.TransactionManagementError`. See :ref:`async-atomic`
-for task ownership and nesting rules.
+        async with transaction.atomic():
+            book = await Book.objects.acreate(...)
+            await book.tags.aset(tags)
 
 Existing synchronous transaction code can still be wrapped in a single function
 and called using :func:`sync_to_async`.
