@@ -248,57 +248,80 @@ Django provides a single API to control database transactions.
 Asynchronous atomic blocks
 --------------------------
 
-Use ``async with transaction.atomic()`` with asynchronous ORM methods::
+``atomic`` can also be used in asynchronous code, both as a decorator on a
+coroutine function and as an asynchronous context manager::
 
-    async def create_reporter():
-        # This task owns the async atomic block.
-        async with transaction.atomic():
-            reporter = await Reporter.objects.acreate(first_name="Tintin")
-            # A savepoint in the same task and transaction.
-            async with transaction.atomic():
-                await Reporter.objects.filter(pk=reporter.pk).aupdate(last_name="Reporter")
+    from django.db import transaction
 
-``atomic`` can also decorate a coroutine function. The whole call then runs in
-an async atomic block, as if its body were wrapped in ``async with
-transaction.atomic()``::
 
     @transaction.atomic
-    async def create_reporter():
-        await Reporter.objects.acreate(first_name="Tintin")
+    async def deactivate_author(author_id):
+        author = await Author.objects.select_for_update().aget(pk=author_id)
+        author.is_active = False
+        await author.asave()
+        await deactivate_author_articles(author)
 
-Each call enters its own block, so the task ownership rules below apply to
-the task that awaits the decorated function. ``atomic`` cannot decorate an
-async generator function; doing so raises a ``TypeError``.
 
-Each outermost async atomic block belongs to the task that enters it.
-Nesting in the same task uses the same worker and connection and normally
-creates savepoints. Calling another coroutine with ``await`` does not create
-a new task, so that coroutine can also enter nested atomic blocks.
+    async def deactivate_author_articles(author):
+        async with transaction.atomic():
+            async for article in Article.objects.filter(author=author):
+                article.is_active = False
+                await article.asave()
 
-A task that inherits another task's async atomic context cannot enter an
-async atomic block. Django raises
-:exc:`~django.db.transaction.TransactionManagementError` before creating a
-savepoint or allocating a new worker. This applies even if the parent
-immediately awaits the child. It includes tasks created by
-``asyncio.create_task()`` or ``asyncio.gather()``, and tasks created by an
-``async_to_sync()`` bridge inside an async atomic context.
+.. note::
 
-The same ownership rule applies to synchronous ``atomic`` blocks and
-decorators reached through ``sync_to_async()``. The owning task can call
-these helpers, but a child task cannot use them to enter or exit an atomic
-block. This also applies to ORM methods that open atomic blocks internally,
-such as ``abulk_create()`` and ``aupdate_or_create()``. Await these operations
-in the owning task instead of scheduling them in child tasks.
+    ``atomic`` cannot decorate an async generator function; doing so raises a
+    ``TypeError``.
 
-Prefer to keep database work in the owning task. If you create child tasks,
-ensure they all finish before the atomic block exits, for example by using
-``asyncio.TaskGroup`` inside the block. Their ORM calls can still share the
-parent's transaction. Creating a task does not isolate its database work or
-guarantee the order of concurrent queries.
+Async ``atomic`` blocks have two restrictions on tasks started inside them,
+for example with :func:`asyncio.create_task`, :func:`asyncio.gather`, or
+:class:`asyncio.TaskGroup`.
 
-Outside an existing transaction, separate tasks can each enter an outermost
-async atomic block. These use independent workers and connections, so one
-transaction can commit while another rolls back.
+Tasks can't use ``atomic``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A task started inside an async ``atomic`` block can't use ``atomic``; doing so
+raises :exc:`~django.db.transaction.TransactionManagementError`. This includes
+ORM methods that use ``atomic`` internally, such as ``abulk_create()`` and
+``aupdate_or_create()``::
+
+    async with transaction.atomic():
+        # Raises TransactionManagementError.
+        await asyncio.gather(
+            deactivate_author(1),
+            deactivate_author(2),
+        )
+
+Await the calls one by one instead::
+
+    async with transaction.atomic():
+        await deactivate_author(1)
+        await deactivate_author(2)
+
+Tasks must finish before the block exits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each outermost async ``atomic`` block opens a new database connection, which
+Django closes when the block exits. A task that is still running and makes a
+query after the block exits raises ``RuntimeError``::
+
+    async def log_deactivation(author_id):
+        await DeactivationLog.objects.acreate(author_id=author_id)
+
+
+    async def deactivate_and_log(author_id):
+        async with transaction.atomic():
+            await deactivate_author(author_id)
+            # The task may still be running when the block exits.
+            asyncio.create_task(log_deactivation(author_id))
+
+.. note::
+
+    An outermost async ``atomic`` block doesn't reuse the connection of the
+    current request; it always opens a new one. For example,
+    ``asyncio.gather()`` with 10 tasks, each running its own ``atomic`` block,
+    opens 10 connections at once. Make sure your database's connection limit,
+    or your connection pool, allows for this.
 
 If there is no inherited async atomic context, an async block reached
 through ``async_to_sync()`` can still join an existing synchronous
