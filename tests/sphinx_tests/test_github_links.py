@@ -32,9 +32,18 @@ def h():
 
 class I:
     def j(self):
-        pass""")
+        pass
 
-        self.assertEqual(locator.node_line_numbers, {"h": 5, "I": 8, "I.j": 9})
+    async def k(self):
+        pass
+
+async def l():
+    pass""")
+
+        self.assertEqual(
+            locator.node_line_numbers,
+            {"h": 5, "I": 8, "I.j": 9, "I.k": 12, "l": 15},
+        )
         self.assertEqual(locator.import_locations, {"b": "a", "c": "a", "e": ".d"})
 
     def test_module_name_to_file_path_package(self):
