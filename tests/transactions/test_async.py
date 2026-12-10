@@ -3,6 +3,7 @@ import gc
 import inspect
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from unittest import mock, skipUnless
 
 from asgiref.sync import async_to_sync, sync_to_async
@@ -966,6 +967,167 @@ class AsyncAtomicOnCommitTests(WorkerCleanupMixin, TransactionTestCase):
             self.assertEqual(callbacks, [])
         self.assertEqual(callbacks, [1, 3])
 
+    async def test_aon_commit(self):
+        callbacks = []
+
+        async def callback():
+            await asyncio.sleep(0)
+            callbacks.append(1)
+
+        async with transaction.atomic():
+            await transaction.aon_commit(callback)
+            self.assertEqual(callbacks, [])
+
+        self.assertEqual(callbacks, [1])
+
+    async def test_aon_commit_discarded_on_rollback(self):
+        callbacks = []
+
+        async def callback():
+            callbacks.append(1)
+
+        with self.assertRaisesMessage(ValueError, "Undo transaction"):
+            async with transaction.atomic():
+                await transaction.aon_commit(callback)
+                raise ValueError("Undo transaction")
+
+        self.assertEqual(callbacks, [])
+
+    async def test_aon_commit_discarded_on_savepoint_rollback(self):
+        callbacks = []
+
+        async def callback(value):
+            callbacks.append(value)
+
+        async with transaction.atomic():
+            await transaction.aon_commit(partial(callback, 1))
+            with self.assertRaisesMessage(ValueError, "Undo savepoint"):
+                async with transaction.atomic():
+                    await transaction.aon_commit(partial(callback, 2))
+                    raise ValueError("Undo savepoint")
+            await transaction.aon_commit(partial(callback, 3))
+
+        self.assertEqual(callbacks, [1, 3])
+
+    async def test_aon_commit_without_transaction(self):
+        """Outside a transaction, the callback is awaited immediately."""
+        callbacks = []
+
+        async def callback():
+            callbacks.append(1)
+
+        await transaction.aon_commit(callback)
+        self.assertEqual(callbacks, [1])
+
+    async def test_aon_commit_with_orm(self):
+        async def callback():
+            await Reporter.objects.acreate(first_name="Haddock")
+
+        async with transaction.atomic():
+            await transaction.aon_commit(callback)
+            self.assertEqual(await Reporter.objects.acount(), 0)
+
+        self.assertEqual(await Reporter.objects.acount(), 1)
+
+    async def test_aon_commit_robust(self):
+        callbacks = []
+
+        async def failing_callback():
+            raise ValueError("Callback failed")
+
+        async def callback():
+            callbacks.append(1)
+
+        with self.assertLogs("django.db.backends.base", "ERROR") as cm:
+            async with transaction.atomic():
+                await transaction.aon_commit(failing_callback, robust=True)
+                await transaction.aon_commit(callback)
+
+        self.assertEqual(callbacks, [1])
+        self.assertIn("failing_callback", cm.records[0].getMessage())
+
+    async def test_aon_commit_not_robust(self):
+        async def failing_callback():
+            raise ValueError("Callback failed")
+
+        with self.assertRaisesMessage(ValueError, "Callback failed"):
+            async with transaction.atomic():
+                await Reporter.objects.acreate(first_name="Haddock")
+                await transaction.aon_commit(failing_callback)
+
+        # The transaction was committed before the callback was awaited.
+        self.assertEqual(await Reporter.objects.acount(), 1)
+
+    async def test_aon_commit_lambda(self):
+        callbacks = []
+
+        async def callback(value):
+            callbacks.append(value)
+
+        async with transaction.atomic():
+            await transaction.aon_commit(lambda: callback(1))
+            self.assertEqual(callbacks, [])
+        self.assertEqual(callbacks, [1])
+
+    async def test_aon_commit_rejects_non_callable(self):
+        async def callback():
+            pass
+
+        coroutine = callback()
+        try:
+            with self.assertRaisesMessage(
+                TypeError, "aon_commit() requires a callable."
+            ):
+                await transaction.aon_commit(coroutine)
+        finally:
+            coroutine.close()
+
+    async def test_aon_commit_rejects_sync_callbacks(self):
+        msg = "aon_commit() callbacks must return an awaitable, not NoneType."
+        with self.assertRaisesMessage(TypeError, msg):
+            async with transaction.atomic():
+                await Reporter.objects.acreate(first_name="Haddock")
+                await transaction.aon_commit(lambda: None)
+
+        # The transaction was committed before the callback was called.
+        self.assertEqual(await Reporter.objects.acount(), 1)
+
+    async def test_aon_commit_robust_logs_sync_callbacks(self):
+        callbacks = []
+
+        async def callback():
+            callbacks.append(1)
+
+        def sync_callback():
+            pass
+
+        with self.assertLogs("django.db.backends.base", "ERROR") as cm:
+            async with transaction.atomic():
+                await transaction.aon_commit(sync_callback, robust=True)
+                await transaction.aon_commit(callback)
+
+        self.assertEqual(callbacks, [1])
+        self.assertIn(
+            "aon_commit() callbacks must return an awaitable, not NoneType.",
+            cm.records[0].getMessage(),
+        )
+
+    async def test_aon_commit_mixed_with_on_commit(self):
+        """Sync and async callbacks run in registration order."""
+        callbacks = []
+
+        async def callback(value):
+            callbacks.append(value)
+
+        async with transaction.atomic():
+            await sync_to_async(transaction.on_commit)(lambda: callbacks.append(1))
+            await transaction.aon_commit(partial(callback, 2))
+            await sync_to_async(transaction.on_commit)(lambda: callbacks.append(3))
+            await transaction.aon_commit(partial(callback, 4))
+            self.assertEqual(callbacks, [])
+
+        self.assertEqual(callbacks, [1, 2, 3, 4])
+
     async def test_on_commit_can_open_sync_atomic(self):
         @transaction.atomic
         def create():
@@ -1347,6 +1509,34 @@ class AsyncAtomicMultipleDatabaseTests(TransactionTestCase):
         await sync_to_async(sync_caller)()
         for using in self.databases:
             self.assertEqual(await Reporter.objects.using(using).acount(), 1)
+
+    async def test_aon_commit_using(self):
+        """Callbacks are tied to the transaction of the given database."""
+        callbacks = []
+
+        async def callback(value):
+            callbacks.append(value)
+
+        async with transaction.atomic(using="other"):
+            async with transaction.atomic():
+                await transaction.aon_commit(partial(callback, 1), using="other")
+            # Committing "default" doesn't run callbacks of "other".
+            self.assertEqual(callbacks, [])
+        self.assertEqual(callbacks, [1])
+
+    async def test_aon_commit_using_discarded_on_rollback(self):
+        callbacks = []
+
+        async def callback(value):
+            callbacks.append(value)
+
+        async with transaction.atomic():
+            with self.assertRaisesMessage(ValueError, "Undo other"):
+                async with transaction.atomic(using="other"):
+                    await transaction.aon_commit(partial(callback, 1), using="other")
+                    await transaction.aon_commit(partial(callback, 2))
+                    raise ValueError("Undo other")
+        self.assertEqual(callbacks, [2])
 
 
 @skipUnlessDBFeature("uses_savepoints")
