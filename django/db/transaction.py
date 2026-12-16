@@ -4,9 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ContextDecorator, contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from inspect import isasyncgenfunction, iscoroutinefunction
+from inspect import isasyncgenfunction, isawaitable, iscoroutinefunction
 
-from asgiref.sync import ThreadSensitiveContext, get_current_task, sync_to_async
+from asgiref.sync import (
+    ThreadSensitiveContext,
+    async_to_sync,
+    get_current_task,
+    sync_to_async,
+)
 
 from django.db import (
     DEFAULT_DB_ALIAS,
@@ -151,6 +156,31 @@ def on_commit(func, using=None, robust=False):
     If the current transaction is rolled back, `func` will not be called.
     """
     get_connection(using).on_commit(func, robust)
+
+
+async def aon_commit(func, using=None, robust=False):
+    """
+    Register `func` to be called when the current transaction is committed,
+    and await the awaitable it returns. If the current transaction is rolled
+    back, `func` will not be called.
+    """
+    if not callable(func):
+        raise TypeError("aon_commit() requires a callable.")
+
+    async def run():
+        result = func()
+        if not isawaitable(result):
+            raise TypeError(
+                "aon_commit() callbacks must return an awaitable, not %s."
+                % type(result).__name__
+            )
+        await result
+
+    @wraps(func)
+    def callback():
+        async_to_sync(run)()
+
+    await sync_to_async(on_commit)(callback, using, robust)
 
 
 #################################

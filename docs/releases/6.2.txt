@@ -62,6 +62,10 @@ Each transaction uses its own database connection, which keeps it separate
 from queries made concurrently by other tasks. See :ref:`async-transactions`
 for details and guidance.
 
+The new :func:`~django.db.transaction.aon_commit` function registers an
+asynchronous callback to be awaited after the current transaction is
+committed.
+
 Support for the HTTP ``QUERY`` method
 -------------------------------------
 

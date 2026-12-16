@@ -350,7 +350,7 @@ are caught and logged to the ``django.db.backends.base`` logger.
 You can use :meth:`.TestCase.captureOnCommitCallbacks` to test callbacks
 registered with :func:`on_commit`.
 
-To use :func:`on_commit` in asynchronous code, see
+In asynchronous code, use :func:`aon_commit`. See
 :ref:`async-transactions-on-commit`.
 
 Savepoints
@@ -714,47 +714,33 @@ outside of the transaction, any query that it then makes raises a
 Performing actions after commit
 -------------------------------
 
-:func:`on_commit` is a synchronous function, which registers a callback on the
-current thread's database connection. To use it inside an asynchronous
-``atomic`` block, call it using :func:`~asgiref.sync.sync_to_async`, so that
-it runs in the block's worker thread::
+.. function:: aon_commit(func, using=None, robust=False)
 
-    from asgiref.sync import sync_to_async
-    from django.db import transaction
+    Asynchronous version of :func:`on_commit`. After the current transaction
+    is committed, ``func`` is called and the awaitable it returns is awaited.
+    ``func`` is usually a coroutine function, but a ``lambda`` or
+    :func:`functools.partial` that returns a coroutine works too. If ``func``
+    doesn't return an awaitable, ``TypeError`` is raised when it's called::
+
+        from django.db import transaction
 
 
-    async def viewfunc(request):
-        async with transaction.atomic():
-            await do_stuff()
-            await sync_to_async(transaction.on_commit)(send_welcome_email)
+        async def send_welcome_email(user): ...
+
+
+        async def create_user(email):
+            async with transaction.atomic():
+                user = await User.objects.acreate(email=email)
+                await Profile.objects.acreate(user=user)
+                await transaction.aon_commit(lambda: send_welcome_email(user))
+
+    The ``using`` and ``robust`` arguments work as for :func:`on_commit`.
+    Callbacks are awaited before the ``atomic`` block finishes exiting.
 
 Calling ``on_commit()`` directly from asynchronous code raises
-:exc:`~django.core.exceptions.SynchronousOnlyOperation`. Don't pass
-``thread_sensitive=False`` to ``sync_to_async()`` here: the call would then
-run in a different thread, where no transaction is open, and the callback
-would be executed immediately.
-
-Callbacks are called synchronously, in the block's worker thread, after the
-transaction is committed and before the block finishes exiting. A coroutine
-function registered as a callback would be called but never awaited, and so its
-body wouldn't run. To use a coroutine function as a callback, wrap it with
-:func:`~asgiref.sync.async_to_sync`::
-
-    from asgiref.sync import async_to_sync, sync_to_async
-    from django.db import transaction
-
-
-    async def send_welcome_email(): ...
-
-
-    async def viewfunc(request):
-        async with transaction.atomic():
-            await do_stuff()
-            callback = async_to_sync(send_welcome_email)
-            await sync_to_async(transaction.on_commit)(callback)
-
-The other synchronous functions in this module, such as :func:`set_rollback`,
-can be called using ``sync_to_async()`` in the same way.
+:exc:`~django.core.exceptions.SynchronousOnlyOperation`. The other synchronous
+functions in this module, such as :func:`set_rollback`, can be called using
+:func:`~asgiref.sync.sync_to_async`.
 
 Synchronous code
 ----------------

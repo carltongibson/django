@@ -27,6 +27,9 @@ class CodeLocator(ast.NodeVisitor):
     def visit_FunctionDef(self, node):
         self.visit_node(node)
 
+    def visit_AsyncFunctionDef(self, node):
+        self.visit_node(node)
+
     def visit_ClassDef(self, node):
         self.visit_node(node)
 
